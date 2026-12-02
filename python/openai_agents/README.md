@@ -1120,6 +1120,84 @@ the same topic, the event can land among those events. Set
 to make the run raise only after the activity has published it, which
 keeps the event ahead of the next model call's events.
 
+## Model Calls in Background Mode
+
+⚠️ **Experimental** - This functionality is subject to change prior to General Availability.
+
+When a model activity attempt is interrupted, by a Worker crash or shutdown, an attempt
+timeout or a retryable error, Temporal retries the activity and the retry sends the request
+again, so a long call starts over and is paid for twice. With OpenAI's
+[background mode](https://developers.openai.com/api/docs/guides/background), the retry
+continues the same response instead. Set it in the agent's `ModelSettings`:
+
+```python
+from agents import Agent, ModelSettings
+
+agent = Agent(
+    name="Reviewer",
+    instructions="Review the findings and reach a conclusion.",
+    # Or extra_body={"background": True}
+    model_settings=ModelSettings(extra_args={"background": True}),
+)
+```
+
+The model activity starts the response in background mode, records its ID in the activity's
+heartbeat details, and polls the response until it finishes. A retried attempt reads the ID
+and polls the same response, or returns it at once if it has completed. It starts a new
+response, as a retry without background mode does, only when the earlier one failed, ended
+incomplete, was cancelled or is gone; with `store=False` or Zero Data Retention, OpenAI keeps a
+background response only for a limited time. An error while polling fails the attempt as any
+other OpenAI error does, and after a retryable one the retry continues the response. A
+response that fails with any code except `server_error`, `rate_limit_exceeded` or
+`vector_store_timeout` fails the call with a non-retryable `OpenAIBackgroundResponseFailed`,
+since a retry would send the same request. The ID travels in heartbeat details, so a
+background call's heartbeats go through your payload codec.
+
+This applies to `Runner.run` calls through the plugin's default model provider
+(`OpenAIAgentsPlugin` without `model_provider`) with the Responses API over HTTP. Other calls
+get `background` as they do outside Temporal, and nothing continues or cancels their
+response: streamed calls, Chat Completions and LiteLLM models, the Responses websocket
+transport, and a custom `model_provider`. A custom provider's `OpenAIResponsesModel` returns a
+non-streaming background response before it finishes, with no output.
+
+`start_to_close_timeout` (60 seconds by default) limits each attempt, not the response. A
+longer response times out the attempt and continues on the next one, but each timeout fails an
+attempt and adds a retry delay, so set it longer than the calls you expect.
+
+The plugin cancels the response when no attempt will continue it: when the workflow cancels
+the call, for example because an input guardrail tripped; when the call fails with a
+non-retryable error; when the last attempt that the retry policy's `maximum_attempts` allows
+fails or its Worker shuts down; when the workflow closes while the call runs, for example
+because it was cancelled or terminated; and when the last attempt times out. The attempt can't
+tell the last two from an attempt timeout that a retry follows, so it asks the server with
+`DescribeWorkflowExecution`, and cancels the response if the workflow has closed or the
+activity is no longer pending or has a cancel requested; give the Worker's client permission
+to describe workflows.
+Without an answer, the attempt logs a warning and leaves the response running. A Worker
+shutdown, a pause, a reset and a timeout that a retry follows leave the response for the next
+attempt. An input guardrail trip that the workflow doesn't catch fails its workflow task,
+which discards the cancel; with
+`cancellation_type=ActivityCancellationType.WAIT_CANCELLATION_COMPLETED`, the response is
+cancelled before the run raises.
+
+A background response keeps running when the attempt reading it stops, so a response that no
+attempt reads runs to the end and is billed in full, including the hosted tools it calls. That
+happens when retries end for a reason the attempt can't see, such as
+`schedule_to_close_timeout`, `non_retryable_error_types` or a retry policy changed during the
+attempt; when the workflow is cancelled or
+terminated between attempts; when an operator resets or unpauses the activity with
+`reset_heartbeat`, which clears the ID; when the attempt ends, by a Worker crash, shutdown or
+any other cancel, after OpenAI accepts the request but before the Worker records its ID,
+usually under a second, or the reply to that request is lost, since the OpenAI client sends no
+idempotency key; and when a local activity's Worker
+crashes. Each retry from `ModelSettings.retry` is a new activity and starts a new response, so
+prefer `retry_policy` in `ModelActivityParameters`. With `use_local_activity=True`, nothing
+records the ID, so each retry starts a new response, and an attempt that ends early cancels
+its own.
+
+Earlier versions of the plugin return the response before it finishes, so upgrade every
+Worker that runs model activities before you set `background`.
+
 ## Feature Support
 
 This integration is presently subject to certain limitations.
@@ -1161,10 +1239,11 @@ client's own retries turned off. Set them before you create the Worker.
 
 ### Model Response format
 
-| Model Response | Supported            |
-| :------------- | :------------------: |
-| Get Response   |         Yes          |
-| Streaming      | Yes (experimental)   |
+| Model Response  | Supported                             |
+| :-------------- | :-----------------------------------: |
+| Get Response    |                  Yes                  |
+| Streaming       |          Yes (experimental)           |
+| Background mode | Yes (experimental, `Runner.run` only) |
 
 ### Tools
 

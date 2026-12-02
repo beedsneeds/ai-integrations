@@ -26,6 +26,8 @@ from agents import (
     ModelSettings,
     ModelTracing,
     OpenAIProvider,
+    OpenAIResponsesModel,
+    OpenAIResponsesWSModel,
     RunContextWrapper,
     Tool,
     ToolCaller,
@@ -58,10 +60,11 @@ from typing_extensions import Required, TypedDict
 from temporalio import activity
 from temporalio.contrib.workflow_streams import WorkflowStreamClient
 from temporalio.exceptions import ApplicationError
-from temporalio.openai_agents._heartbeat_decorator import (
-    auto_heartbeater,
-    heartbeating,
+from temporalio.openai_agents._background_responses import (
+    BackgroundResponse,
+    requests_background,
 )
+from temporalio.openai_agents._heartbeat_decorator import heartbeating
 from temporalio.openai_agents._temporal_worker_env_ref import (
     AllowAllWorkerEnvVars,
     _WorkerEnvRefResolver,
@@ -435,6 +438,46 @@ def _raise_for_openai_status(e: APIStatusError) -> NoReturn:
     ) from e
 
 
+async def _get_response(
+    model: Model,
+    input: ActivityModelInput,
+    model_settings: ModelSettings,
+    tools: list[Tool],
+    handoffs: list[Handoff[Any, Any]],
+) -> ModelResponse:
+    try:
+        return await model.get_response(
+            system_instructions=input.get("system_instructions"),
+            input=input["input"],
+            model_settings=model_settings,
+            tools=tools,
+            output_schema=input.get("output_schema"),
+            handoffs=handoffs,
+            tracing=ModelTracing(input["tracing"]),
+            previous_response_id=input.get("previous_response_id"),
+            conversation_id=input.get("conversation_id"),
+            prompt=input.get("prompt"),
+        )
+    except APIStatusError as e:
+        _raise_for_openai_status(e)
+
+
+async def _get_background_response(
+    background: BackgroundResponse,
+    model: Model,
+    input: ActivityModelInput,
+    model_settings: ModelSettings,
+    tools: list[Tool],
+    handoffs: list[Handoff[Any, Any]],
+) -> ModelResponse:
+    """Call ``model``, whose client continues an earlier attempt's background response."""
+    try:
+        return await _get_response(model, input, model_settings, tools, handoffs)
+    except BaseException as e:
+        await background.stop_waiting(e)
+        raise
+
+
 def _cancel_requested() -> bool:
     """Whether the workflow asked to cancel the running activity."""
     details = activity.cancellation_details()
@@ -464,34 +507,47 @@ class ModelActivity:
         resolvable_worker_env_vars: Collection[str] | AllowAllWorkerEnvVars = (),
     ):
         """Initialize the activity with a model provider."""
-        self._model_provider = model_provider or OpenAIProvider(
-            openai_client=_default_openai_client()
-        )
+        # The default provider's client, which background model calls wrap. The plugin
+        # can't reach the client inside a custom provider.
+        self._default_client: AsyncOpenAI | None = None
+        if not model_provider:
+            self._default_client = _default_openai_client()
+            model_provider = OpenAIProvider(openai_client=self._default_client)
+        self._model_provider = model_provider
         self._env_refs = _WorkerEnvRefResolver(resolvable_worker_env_vars)
 
     @activity.defn
-    @auto_heartbeater
     async def invoke_model_activity(self, input: ActivityModelInput) -> ModelResponse:
         """Activity that invokes a model with the given input."""
         model = self._model_provider.get_model(input.get("model_name"))
         model_settings = _align_implicit_model_settings(input, model)
         tools, handoffs = _build_tools_and_handoffs(input, self._env_refs)
 
-        try:
-            return await model.get_response(
-                system_instructions=input.get("system_instructions"),
-                input=input["input"],
-                model_settings=model_settings,
-                tools=tools,
-                output_schema=input.get("output_schema"),
-                handoffs=handoffs,
-                tracing=ModelTracing(input["tracing"]),
-                previous_response_id=input.get("previous_response_id"),
-                conversation_id=input.get("conversation_id"),
-                prompt=input.get("prompt"),
+        # Only the default provider's Responses model over HTTP: the websocket model, a
+        # subclass, sends requests another way and waits for the response itself.
+        if (
+            self._default_client is not None
+            and isinstance(model, OpenAIResponsesModel)
+            and not isinstance(model, OpenAIResponsesWSModel)
+            and requests_background(
+                model_settings.extra_args, model_settings.extra_body
             )
-        except APIStatusError as e:
-            _raise_for_openai_status(e)
+        ):
+            background = BackgroundResponse(self._default_client)
+            # The same model on the wrapped client, whatever the global defaults
+            # have become since the Worker started.
+            background_model = OpenAIProvider(
+                openai_client=background.client,
+                use_responses=True,
+                use_responses_websocket=False,
+            ).get_model(input.get("model_name"))
+            async with heartbeating(details=background.heartbeat_details):
+                return await _get_background_response(
+                    background, background_model, input, model_settings, tools, handoffs
+                )
+
+        async with heartbeating():
+            return await _get_response(model, input, model_settings, tools, handoffs)
 
     @activity.defn
     async def invoke_model_activity_streaming(
